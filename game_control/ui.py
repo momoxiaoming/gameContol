@@ -7,6 +7,7 @@ from tkinter import messagebox, ttk
 from typing import Any
 
 from .config_store import ConfigStore
+from .faker_input_backend import FakerInputBackend
 from .keys import capture_key_expression, capture_modifier_name, parse_key_combination
 from .models import KeyAction, RunOptions
 from .runner import Progress, SequenceRunner
@@ -25,11 +26,13 @@ class GameControlApp:
     INPUT_MODES = {
         "窗口消息（启动时聚焦）": "background",
         "前台兼容（激活目标窗口）": "foreground",
+        "虚拟 HID（需 FakerInput 驱动）": "fakerinput",
     }
 
     def __init__(self, root: tk.Tk) -> None:
         self.root = root
         self.backend = Win32Backend()
+        self.faker_input = FakerInputBackend()
         self.store = ConfigStore()
         self.runner = SequenceRunner(self.backend.post_combination, self.backend.is_window)
         self.events: queue.SimpleQueue[tuple[str, Any]] = queue.SimpleQueue()
@@ -47,6 +50,7 @@ class GameControlApp:
         self.drag_from: int | None = None
         self.stop_requested = False
         self.run_is_finite = False
+        self.running_mode: str | None = None
         self.mutable_widgets: list[tk.Widget] = []
 
         self._configure_root()
@@ -238,6 +242,8 @@ class GameControlApp:
             width=25,
         )
         self.mode_combo.grid(row=2, column=2, sticky="w", padx=(14, 0), pady=(4, 0))
+        self.hid_status_button = ttk.Button(panel, text="检测虚拟 HID", command=self._check_faker_input)
+        self.hid_status_button.grid(row=2, column=3, sticky="w", padx=(10, 0), pady=(4, 0))
 
         controls = ttk.Frame(panel, style="Surface.TFrame")
         controls.grid(row=1, column=5, rowspan=2, sticky="e")
@@ -246,7 +252,20 @@ class GameControlApp:
         self.stop_button = ttk.Button(controls, text="停止", style="Danger.TButton", command=self._stop, state="disabled")
         self.stop_button.pack(side="left")
         panel.columnconfigure(4, weight=1)
-        self.mutable_widgets.extend([rounds_entry, round_interval_entry, self.mode_combo])
+        self.mutable_widgets.extend([rounds_entry, round_interval_entry, self.mode_combo, self.hid_status_button])
+
+    def _check_faker_input(self) -> None:
+        try:
+            self.faker_input.connect()
+            messagebox.showinfo(
+                "虚拟 HID 检测",
+                "已检测到 FakerInput 虚拟键盘驱动，可以使用虚拟 HID 模式。",
+                parent=self.root,
+            )
+        except RuntimeError as exc:
+            messagebox.showwarning("虚拟 HID 不可用", str(exc), parent=self.root)
+        finally:
+            self.faker_input.disconnect()
 
     def _refresh_windows(self) -> None:
         try:
@@ -509,10 +528,21 @@ class GameControlApp:
         if not self.target:
             messagebox.showwarning("未选择窗口", "请先选择或捕获目标窗口", parent=self.root)
             return
+        mode: str | None = None
         try:
             options = self._read_options()
+            if not self.actions:
+                raise ValueError("请至少添加一个键位")
             mode = self.INPUT_MODES[self.input_mode_var.get()]
-            sender = self.backend.send_input_combination if mode == "foreground" else self.backend.post_combination
+            if mode == "fakerinput":
+                for action in self.actions:
+                    self.faker_input.validate_combination(parse_key_combination(action.key))
+                self.faker_input.connect()
+                sender = self.faker_input.send_combination
+            elif mode == "foreground":
+                sender = self.backend.send_input_combination
+            else:
+                sender = self.backend.post_combination
             self.backend.focus_window(self.target.hwnd)
             self.runner = SequenceRunner(sender, self.backend.is_window)
             self.runner.start(
@@ -523,13 +553,20 @@ class GameControlApp:
                 on_finished=lambda error: self.events.put(("finished", error)),
             )
             self.run_is_finite = options.rounds != -1 and all(action.count != -1 for action in self.actions)
+            self.running_mode = mode
         except (ValueError, RuntimeError) as exc:
+            if mode == "fakerinput":
+                self.faker_input.disconnect()
             messagebox.showwarning("无法开始", str(exc), parent=self.root)
             return
         self._set_running(True)
         self.stop_requested = False
         self.counter_var.set("已发送 0 次")
-        mode_status = "前台兼容模式" if mode == "foreground" else "窗口消息模式"
+        mode_status = {
+            "background": "窗口消息模式",
+            "foreground": "前台兼容模式",
+            "fakerinput": "虚拟 HID 模式",
+        }[mode]
         self.status_var.set(f"正在以{mode_status}执行按键序列…")
 
     def _stop(self) -> None:
@@ -572,6 +609,9 @@ class GameControlApp:
             self.tree.see(iid)
 
     def _show_finished(self, error: str | None) -> None:
+        if self.running_mode == "fakerinput":
+            self.faker_input.disconnect()
+        self.running_mode = None
         self._set_running(False)
         if error:
             self.status_var.set("任务因错误停止")
@@ -623,6 +663,7 @@ class GameControlApp:
         if self.capturing_key:
             self._end_key_capture(cancelled=True)
         self.runner.stop()
+        self.faker_input.disconnect()
         try:
             self._save_config()
         except OSError:
