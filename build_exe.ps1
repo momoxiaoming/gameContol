@@ -6,6 +6,8 @@ $ErrorActionPreference = "Stop"
 
 $projectRoot = Split-Path -Parent $MyInvocation.MyCommand.Path
 $python = Join-Path $projectRoot ".venv-build\Scripts\python.exe"
+$installerScripts = Join-Path $projectRoot "scripts"
+$installerPackages = Join-Path $projectRoot "drivers\packages"
 
 if (-not (Test-Path -LiteralPath $python)) {
     py -3 -m venv (Join-Path $projectRoot ".venv-build")
@@ -17,6 +19,9 @@ if (-not (Test-Path -LiteralPath $python)) {
     --clean `
     --onefile `
     --windowed `
+    --uac-admin `
+    --add-data "$installerScripts;scripts" `
+    --add-data "$installerPackages;drivers\packages" `
     --name $OutputName `
     (Join-Path $projectRoot "main.py")
 

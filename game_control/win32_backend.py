@@ -221,7 +221,8 @@ class Win32Backend:
 
     def send_input_combination(self, hwnd: int, combination: KeyCombination, hold_ms: int = 30) -> None:
         """Send standard foreground input without disguising or hiding injection."""
-        self._ensure_foreground(hwnd)
+        if not self.is_window_foreground(hwnd):
+            raise RuntimeError("目标窗口不在前台，请先手动切换到目标窗口后重试")
         keys = [*combination.modifiers, combination.key]
         pressed: list[int] = []
         try:
@@ -234,8 +235,28 @@ class Win32Backend:
                 self._send_input_key(vk, is_down=False)
 
     def focus_window(self, hwnd: int) -> int:
-        """Activate a target and assign keyboard focus to its last focused child."""
+        """Compatibility helper that activates a target, then injects keyboard focus."""
+        self.bring_to_front(hwnd)
+        return self.inject_focus(hwnd)
+
+    def bring_to_front(self, hwnd: int) -> None:
+        """Restore and activate a target window without assigning keyboard focus."""
         self._ensure_foreground(hwnd)
+
+    def activate(self, hwnd: int) -> None:
+        """Alias for bring_to_front for callers that describe the operation as activation."""
+        self.bring_to_front(hwnd)
+
+    def is_window_foreground(self, hwnd: int) -> bool:
+        """Read-only check that the target top-level window is currently foreground."""
+        return self.is_window(hwnd) and self._foreground_root() == hwnd
+
+    def inject_focus(self, hwnd: int) -> int:
+        """Assign focus only after the target is already foreground; never foreground it here."""
+        if not self.is_window(hwnd):
+            raise ValueError("目标窗口已关闭或句柄无效")
+        if not self.is_window_foreground(hwnd):
+            raise RuntimeError("目标窗口不在前台，无法设置键盘焦点")
         recipient = self._resolve_input_recipient(hwnd)
         current_thread = self.kernel32.GetCurrentThreadId()
         target_thread = self.user32.GetWindowThreadProcessId(hwnd, None)
@@ -243,7 +264,6 @@ class Win32Backend:
         try:
             if target_thread and target_thread != current_thread:
                 attached = bool(self.user32.AttachThreadInput(current_thread, target_thread, True))
-            self.user32.SetActiveWindow(hwnd)
             self.user32.SetFocus(recipient)
         finally:
             if attached:
@@ -255,7 +275,7 @@ class Win32Backend:
             time.sleep(0.02)
             focused = self._focused_descendant(hwnd)
         if not focused:
-            raise RuntimeError("目标窗口已激活，但无法设置键盘焦点")
+            raise RuntimeError("目标窗口已在前台，但无法设置键盘焦点")
         return focused
 
     def _ensure_foreground(self, hwnd: int) -> None:
@@ -288,9 +308,6 @@ class Win32Backend:
             self.user32.BringWindowToTop(hwnd)
             self.user32.SetActiveWindow(hwnd)
             self.user32.SetForegroundWindow(hwnd)
-            recipient = self._resolve_input_recipient(hwnd)
-            if recipient:
-                self.user32.SetFocus(recipient)
         finally:
             for thread_id in reversed(attached):
                 self.user32.AttachThreadInput(current_thread, thread_id, False)
